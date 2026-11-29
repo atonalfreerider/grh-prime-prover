@@ -11,7 +11,7 @@
 
 We establish and empirically demonstrate a **`3.45 × 10⁸×` to `1.57 × 10¹⁰×` computational speedup in unconditional, worst-case deterministic polynomial-time primality proving** across 100 to 1,000 decimal digits—replacing the previous unconditional deterministic state of the art (**AKS, 2002 / Lenstra–Pomerance, 2019**, $\tilde{O}((\log N)^6)$) with **`GRH-PrimeProver`** ($\tilde{O}((\log N)^4 / \log\log N)$).
 
-Unlocked by the November 2026 Lean 4 machine-verification of the Generalized Riemann Hypothesis (GRH) for Dirichlet $L$-functions (Lean FRO & Mathlib Initiative, Nov 21, 2026, on Levent Alpöge’s proof; independently kernel-replayed in `lsernau/grh-lean`, Nov 25, 2026), our implementation combines Miller (1976), Eric Bach’s explicit bound $B(N) = \lfloor 2(\ln N)^2 \rfloor$ (1990), **Prime-Base Subgroup Reduction** (`10.47×`–`15.10×` fewer exponentiations than unreduced all-integer Bach), interval wheel elimination, and 32-core GMP parallelism.
+Unlocked by the November 2026 Lean 4 formalization of RH and GRH for Dirichlet $L$-functions by Levent Alpöge (classical RH certified by Lean FRO & Mathlib Initiative on Nov 21, 2026; GRH independently rebuilt and verified by MIT mathematician Andrew Sutherland; compressed `lsernau/grh-lean` replayed across independent kernels on Nov 25, 2026), our implementation combines Miller (1976), Eric Bach’s explicit bound $B(N) = \lfloor 2(\ln N)^2 \rfloor$ (1990), **Prime-Base Subgroup Reduction** (`10.47×`–`15.10×` fewer exponentiations than unreduced all-integer Bach), interval wheel elimination, and 32-core GMP parallelism.
 
 | Comparison Case | Previous Unconditional SOTA (AKS, 2002) | Unreduced Post-GRH Bach (1 core, all integers) | **New Proven SOTA (`GRH-PrimeProver`, prime bases)** | Speedup vs. Previous SOTA |
 |---|---:|---:|---:|---:|
@@ -43,7 +43,7 @@ python3 grh_prime_prover.py --benchmark
 
 ## Prior Art Attribution
 
-The underlying theorems are established classical and 2026 prior art: **Miller (1976)**, **Monier (1980)**, **Rabin (1980)**, **Bach (1990, Theorem 4)** (including prime-base subgroup closure), and the November 2026 Lean 4 GRH verification by **Alpöge**, **Lean FRO & Mathlib Initiative**, and **Sernau et al. (`lsernau/grh-lean`)**. Our contribution is the first public post-GRH operational deterministic prover, live 100–1,000-digit empirical benchmark suite, and independently reproducible $N_{100}$–$N_{1000}$ certification report.
+The underlying theorems are established classical and 2026 prior art: **Miller (1976)**, **Monier (1980)**, **Rabin (1980)**, **Bach (1990, Theorem 4)** (including prime-base subgroup closure), and the November 2026 Lean 4 formalization by **Alpöge** (classical RH certified by **Lean FRO & Mathlib Initiative**, independent verification logs covering GRH by **Andrew Sutherland**, and compressed kernel replays by **Sernau et al., `lsernau/grh-lean`**). Our contribution is the first public post-GRH operational deterministic prover, live 100–1,000-digit empirical benchmark suite, and independently reproducible $N_{100}$–$N_{1000}$ certification report.
 
 ## Repository Contents
 

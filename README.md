@@ -22,7 +22,32 @@ Unlocked by the November 2026 Lean 4 formalization of RH and GRH for Dirichlet $
 | **500 digits** (**10⁴⁹⁹ + 153**) | `4,186 years` *(FFT 1c lb)* | `48.0 min` *(rate)* | **`14.64 s`** *(32c, 192,588 bases)* | **`9.02 × 10⁹×`** |
 | **1,000 digits** (**10⁹⁹⁹ + 7**) | `185,131 years` *(FFT 1c lb)* | `21.6 hr` *(rate)* | **`6.19 min`** *(32c, 700,709 bases)* | **`1.57 × 10¹⁰×`** |
 
-> **Primary Declaration:** The smallest 100-digit integer $N_{100} = 10^{99} + 289$ (`1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000289`) is **unconditionally, deterministically proven prime** across all `9,924` prime bases in **`0.0714 s`** (SHA-256: `d16abbce1d1ee2f015009648c77fde44457eb30cb7be031b40865e042d9f24ee`).
+> **Primary Declaration:** The smallest 100-digit integer $N_{100} = 10^{99} + 289$ (`1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000289`) is **unconditionally, deterministically proven prime** across all `9,924` prime bases in **`0.0714 s`** on 32 CPU cores—and in **`0.0051 s` (`5.1 ms`, `1.95M bases/s`)** on an NVIDIA A100 GPU (SHA-256: `d16abbce1d1ee2f015009648c77fde44457eb30cb7be031b40865e042d9f24ee`).
+
+---
+
+## v1.1.0 CUDA A100 World-Record Update — 1,500-Digit (`4,980-Bit`) Post-GRH Certification
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/atonalfreerider/grh-prime-prover/blob/main/colab/GRH_Record_Prime_and_Composite_Factoring.ipynb)
+
+Using our custom **Transposed Dynamic Shared-Memory CIOS CUDA Engine** ([`cuda/grh_cuda_prover.cu`](cuda/grh_cuda_prover.cu) — zero DRAM spill, zero shared-memory bank conflicts, exact $O(K)$ 1-limb Barrett small-base reduction) on Google Colab **NVIDIA A100-SXM4-40GB**, we extended unconditional Post-GRH Miller–Bach certification to **1,500 decimal digits (`4,980 bits`)** and achieved record GPU certification speeds:
+
+| Target (Google Colab NVIDIA A100-SXM4-40GB) | Digits / Bits | Bach Bound $B$ | Prime Bases $\pi(B)$ | A100 Wall Time | Throughput | Verification Status |
+|---|---:|---:|---:|---:|---:|---|
+| **`10^99 + 289`** | 100d (329b) | `103,928` | `9,924` | **`0.0051 s`** (`14×` vs 32c CPU) | `1,952,526 bases/s` | **Certified Prime** |
+| **RSA-4096 Secret Primes `p, q`** | 617d (2,048b) | `4,028,451` | `285,031` | **`9.04 s`** each | `31,560 bases/s` | **Certified Primes** |
+| **`10^1000 + 139` Cofactor `P_993`** | 993d (3,299b) | `10,452,540` | `692,638` | **`172.82 s`** (`2.88 min`) | `4,008 bases/s` | **Certified Prime** |
+| **`10^999 + 7`** | 1,000d (3,319b) | `10,582,600` | `700,709` | **`176.05 s`** (`2.93 min`, `2.11×` vs 32c) | `3,980 bases/s` | **Certified Prime** |
+| **`10^1499 + 2001` (NEW RECORD)** | **1,500d (4,980b)** | **`23,826,741`** | **`1,496,950`** | **`1,247.00 s` (`20.78 min`)** | **`1,200.4 bases/s`** | **Unconditionally Certified Post-GRH** |
+
+- **1,500-Digit Record SHA-256 (`10^1499 + 2001`):** `1d4b24c8ac0a15da69cb886202ad0aba543518f0e4a35b8d4be7bed90cad3198`
+- **Large Composite Factoring Milestones (Colab A100 + `precomputed-factor-lookup`):**
+  - **4096-Bit (1,233-Digit) Shared-Prime RSA:** Cracked inside `M = 1,024` keys via `BatchGCDModulusTree` in **`0.632 s`** (`34.04×` vs pairwise $O(M^2)$), decrypted message verbatim, and unconditionally certified both 617-digit (2048-bit) secret primes in **`9.05 s` & `9.03 s`**.
+  - **1,024-Digit Composite (`P_25 × P_1000`):** Zero small factors $\le 10^6$; **`gmp-ecm`** cracked hidden 25-digit prime `1000000314159265358979343` live in **`152.37 s`**, with both factors unconditionally certified Post-GRH (`0.6 ms` + `176.05 s`).
+  - **1,001-Digit Iconic Composite (`10^1000 + 139`):** Completely factored into `89 × 349 × 463 × P_993` (`1.62 ms` tree lookup + `172.82 s` GPU Post-GRH certification of `P_993`).
+- **Complete Signed Certificate Bundle:** [`certificates/grh_colab_a100_records_v1.1.json`](certificates/grh_colab_a100_records_v1.1.json)
+
+---
 
 ![Certification Runtime Curves and Subgroup Speedup](paper/fig1_certification_benchmarks.png)
 

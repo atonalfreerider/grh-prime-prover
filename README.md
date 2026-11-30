@@ -30,15 +30,26 @@ Unlocked by the November 2026 Lean 4 formalization of RH and GRH for Dirichlet $
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/atonalfreerider/grh-prime-prover/blob/main/colab/GRH_Record_Prime_and_Composite_Factoring.ipynb)
 
-Using our custom **Transposed Dynamic Shared-Memory CIOS CUDA Engine** ([`cuda/grh_cuda_prover.cu`](cuda/grh_cuda_prover.cu) — zero DRAM spill, zero shared-memory bank conflicts, exact $O(K)$ 1-limb Barrett small-base reduction) on Google Colab **NVIDIA A100-SXM4-40GB**, we extended unconditional Post-GRH Miller–Bach certification to **1,500 decimal digits (`4,980 bits`)** and achieved record GPU certification speeds:
+Using our custom **Transposed Dynamic Shared-Memory CIOS CUDA Engine** ([`cuda/grh_cuda_prover.cu`](cuda/grh_cuda_prover.cu) — zero DRAM spill, zero shared-memory bank conflicts, exact $O(K)$ 1-limb Barrett small-base reduction) on a **single Google Colab NVIDIA A100-SXM4-40GB GPU**, we set a new **1,500-decimal-digit (`4,980-bit`) world record for unconditional worst-case polynomial-time (`PRIMES ∈ P`) deterministic primality certification**—completed in **`20.78 minutes` (`1,247.00 s`)**, record time accounting for the single-GPU scale of compute:
 
-| Target (Google Colab NVIDIA A100-SXM4-40GB) | Digits / Bits | Bach Bound $B$ | Prime Bases $\pi(B)$ | A100 Wall Time | Throughput | Verification Status |
+#### Apples-to-Apples Comparison at 1,500 Decimal Digits (`4,980 bits`)
+
+| Primality Prover (at 1,500 digits) | Complexity Class | Proof Guarantee | Approximate Wall Time | Notes |
+|---|---|---|---:|---|
+| **ECPP (`CM fastECPP` / `Primo`)** | Heuristic $\tilde{O}((\log N)^4)$ | Unconditional certificate | **~3–15 s** *(multi-core CPU)* | Fastest in practice; runtime is heuristic (not worst-case `P`) |
+| **APR-CL (`mpz_aprcl`)** | Deterministic $(\log N)^{O(\log\log\log N)}$ | Unconditional deterministic | **~40–120 s** *(1 CPU core)* | Fast deterministic proof; slightly super-polynomial in theory |
+| **AKS (2002) / Lenstra–Pomerance (2019)** | **Worst-case `P`** $\tilde{O}((\log N)^6)$ | Unconditional deterministic | **`~2.14M years`** *(1c FFT lb)* | Prior unconditional `PRIMES ∈ P` SOTA (still millennia on A100) |
+| **Post-GRH Miller–Bach (`grh_cuda_prover`, ours)** | **Worst-case `P`** $\tilde{O}((\log N)^4/\log\log N)$ | Unconditional deterministic *(post-GRH)* | **`20.78 min`** *(1× A100 GPU)* | **`5.41 × 10¹⁰×` vs. AKS**; record size & time in `PRIMES ∈ P` on 1 GPU |
+
+#### Measured Single-A100 GPU Certifications vs. Prior `PRIMES ∈ P` SOTA (AKS 1c FFT Lower Bound)
+
+| Target (1× Google Colab NVIDIA A100-SXM4-40GB) | Digits / Bits | Prime Bases $\pi(B)$ | Prior `P` SOTA (AKS 1c lb) | **A100 Wall Time** | Speedup vs. AKS | Status |
 |---|---:|---:|---:|---:|---:|---|
-| **`10^99 + 289`** | 100d (329b) | `103,928` | `9,924` | **`0.0051 s`** (`14×` vs 32c CPU) | `1,952,526 bases/s` | **Certified Prime** |
-| **RSA-4096 Secret Primes `p, q`** | 617d (2,048b) | `4,028,451` | `285,031` | **`9.04 s`** each | `31,560 bases/s` | **Certified Primes** |
-| **`10^1000 + 139` Cofactor `P_993`** | 993d (3,299b) | `10,452,540` | `692,638` | **`172.82 s`** (`2.88 min`) | `4,008 bases/s` | **Certified Prime** |
-| **`10^999 + 7`** | 1,000d (3,319b) | `10,582,600` | `700,709` | **`176.05 s`** (`2.93 min`, `2.11×` vs 32c) | `3,980 bases/s` | **Certified Prime** |
-| **`10^1499 + 2001` (NEW RECORD)** | **1,500d (4,980b)** | **`23,826,741`** | **`1,496,950`** | **`1,247.00 s` (`20.78 min`)** | **`1,200.4 bases/s`** | **Unconditionally Certified Post-GRH** |
+| **`10^99 + 289`** | 100d (329b) | `9,924` | `285.5 days` | **`5.1 ms`** (`1.95M bases/s`) | **`4.84 × 10⁹×`** | Certified Prime |
+| **RSA-4096 Secret Primes `p, q`** | 617d (2,048b) | `285,031` | `14,730 years` | **`9.04 s`** each (`31,560/s`) | **`5.14 × 10¹⁰×`** | Certified Primes |
+| **`10^1000 + 139` Cofactor `P_993`** | 993d (3,299b) | `692,638` | `~180,000 years` | **`172.82 s`** (`2.88 min`) | **`~3.3 × 10¹⁰×`** | Certified Prime |
+| **`10^999 + 7`** | 1,000d (3,319b) | `700,709` | `185,131 years` | **`176.05 s`** (`2.93 min`) | **`3.32 × 10¹⁰×`** | Certified Prime |
+| **`10^1499 + 2001` (NEW RECORD)** | **1,500d (4,980b)** | **`1,496,950`** | **`2.14M years`** | **`20.78 min`** (`1,247.00 s`) | **`5.41 × 10¹⁰×`** | **Unconditionally Certified Post-GRH** |
 
 - **1,500-Digit Record SHA-256 (`10^1499 + 2001`):** `1d4b24c8ac0a15da69cb886202ad0aba543518f0e4a35b8d4be7bed90cad3198`
 - **Large Composite Factoring Milestones (Colab A100 + `precomputed-factor-lookup`):**

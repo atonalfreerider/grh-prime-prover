@@ -1,28 +1,21 @@
 // ============================================================================
-// grh_cuda_prover.cu
+// grh_cuda_prover.cu  (v2: Transposed Dynamic Shared-Memory CIOS Engine)
 // High-Performance CUDA GPU Post-GRH Unconditional Deterministic Primality Prover
 // Authors: John Voorhees and Google Neon (November 2026)
 // Companion to: https://github.com/atonalfreerider/grh-prime-prover
 //
-// Algorithm:
-//   Miller (1976) + Bach (1990) + Prime-Base Subgroup Reduction:
-//     Test all prime bases p <= min(N - 1, floor(2 * (ln N)^2)) via Strong
-//     Pseudoprime (Miller-Rabin) checks, operationalized post-GRH (Nov 2026).
-//
-// GPU Optimizations:
-//   1. Single non-templated kernel with `#pragma unroll 1` -> compiles in ~2s
-//      with zero cicc SROA explosion, configurable via `-DMAX_LIMBS=...`.
-//   2. Dedicated SOS Montgomery Squaring (1.5 K^2 muls vs 2.0 K^2 general mul).
-//   3. Exact O(K) 1-limb Barrett-reduced small-base multiply for every 1-bit
-//      in exponent d (eliminates ALL O(K^2) multiplications for base a < 2^32!).
-//   4. Constant-memory broadcast for modulus N, exponent d, R mod N, and -R mod N.
-//   5. Chunked kernel execution with live ETA, throughput telemetry, and resume.
-//
-// Build on Colab / CUDA GPU (compiles in ~2 seconds!):
-//   nvcc -O3 -std=c++17 -arch=native -DMAX_LIMBS=320 grh_cuda_prover.cu -o grh_cuda_prover
-//
-// Build locally for CPU bit-exact verification against GMP (no nvcc needed):
-//   g++ -O3 -std=c++17 -DCPU_VERIFY_MODE -x c++ grh_cuda_prover.cu -o grh_cpu_verify
+// v2 Architecture Breakthrough (Zero DRAM Spill, Zero Bank Conflicts):
+//   - Replaces local-memory SOS scratch (3*MAX_LIMBS) with CIOS Montgomery
+//     squaring using ONLY (2*K + 2) limbs per thread stored in on-chip
+//     transposed dynamic __shared__ memory: smem[limb * blockDim.x + tid].
+//   - On NVIDIA A100 (163 KB opt-in shared memory/SM):
+//       1,000d (K=104): 128 threads/block (107 KB/SM) -> 100% on-chip!
+//       2,000d (K=208):  96 threads/block (160 KB/SM) -> 100% on-chip!
+//       3,000d (K=312):  64 threads/block (160 KB/SM) -> 100% on-chip!
+//       4,000d (K=416):  32 threads/block (107 KB/SM) -> 100% on-chip!
+//       5,000d (K=519):  32 threads/block (133 KB/SM) -> 100% on-chip!
+//   - Exact O(K) 1-limb Barrett-reduced small-base multiply reuses T[0..K].
+//   - Compiles in ~2 seconds with `#pragma unroll 1` + `noinline`.
 // ============================================================================
 
 #include <algorithm>
@@ -40,7 +33,7 @@
 #include <vector>
 
 #ifndef MAX_LIMBS
-#define MAX_LIMBS 528 // Default supports up to 16,896 bits (~5,086 decimal digits)
+#define MAX_LIMBS 528 // Supports up to 16,896 bits (~5,086 decimal digits)
 #endif
 
 #ifndef CPU_VERIFY_MODE
@@ -60,7 +53,7 @@ struct ModParams {
     uint32_t one_mont[MAX_LIMBS];       // R mod N = 2^(32*K) mod N
     uint32_t minus_one_mont[MAX_LIMBS]; // (N - 1) * R mod N = N - (R mod N)
     uint32_t n0inv;                     // -N[0]^(-1) mod 2^32
-    uint64_t inv64;                     // floor((2^127 - 1) / N_hi_ceil)
+    uint64_t inv64;                     // floor((2^127 - 1) / (N_hi + 1))
     int K;                              // exact active 32-bit limbs of N (>= 2)
     int shift_S;                        // 32*K - bitlen(N) strictly in [0, 31]
     int d_msb;                          // index of highest set bit in d
@@ -77,204 +70,173 @@ HD static inline uint64_t umul64hi_fn(uint64_t a, uint64_t b) {
 #endif
 }
 
-HD static inline bool gte_N(const uint32_t* a, const uint32_t* b, int K) {
+// Strided access helpers: stride = blockDim.x on GPU (0 bank conflicts!), 1 on CPU
+#define R_AT(i) R[(i) * stride]
+#define T_AT(i) T[(i) * stride]
+
+HD static inline bool gte_strided(const uint32_t* A, const uint32_t* B, int K, int stride) {
     NO_UNROLL
     for (int i = K - 1; i >= 0; --i) {
-        if (a[i] != b[i]) return a[i] > b[i];
+        uint32_t ai = A[i * stride];
+        uint32_t bi = B[i];
+        if (ai != bi) return ai > bi;
     }
     return true;
 }
 
-HD static inline bool eq_K(const uint32_t* a, const uint32_t* b, int K) {
+HD static inline bool eq_strided(const uint32_t* A, const uint32_t* B, int K, int stride) {
     uint32_t diff = 0;
     NO_UNROLL
-    for (int i = 0; i < K; ++i) diff |= (a[i] ^ b[i]);
+    for (int i = 0; i < K; ++i) diff |= (A[i * stride] ^ B[i]);
     return diff == 0;
 }
 
-HD static inline void sub_N(uint32_t* a, const uint32_t* N, int K) {
-    uint64_t borrow = 0;
-    NO_UNROLL
-    for (int i = 0; i < K; ++i) {
-        uint64_t ai = a[i];
-        uint64_t bi = static_cast<uint64_t>(N[i]) + borrow;
-        a[i] = static_cast<uint32_t>(ai - bi);
-        borrow = (ai < bi) ? 1ULL : 0ULL;
-    }
-}
-
 // ============================================================================
-// Dedicated SOS Montgomery Squaring: r <- r^2 * R^(-1) mod N
-// Exploits symmetry a[i]*a[j] = a[j]*a[i] (~1.5 K^2 muls vs 2.0 K^2 general).
+// Transposed Shared-Memory CIOS Montgomery Squaring: R <- R^2 * R_mont^(-1) mod N
+// Uses ONLY (2*K + 2) limbs total (R[0..K-1] and T[0..K+1]). Zero DRAM spill!
 // ============================================================================
-HD static __attribute__((noinline)) void mont_sqr(uint32_t* r, uint32_t* t,
-                                                  const uint32_t* N, uint32_t n0inv, int K) {
+HD static __attribute__((noinline)) void mont_sqr_cios(uint32_t* R, uint32_t* T,
+                                                       const uint32_t* N, uint32_t n0inv,
+                                                       int K, int stride) {
     NO_UNROLL
-    for (int i = 0; i <= 2 * K; ++i) t[i] = 0;
+    for (int j = 0; j <= K + 1; ++j) T_AT(j) = 0U;
 
-    // 1. Off-diagonal products: sum_{0 <= i < j < K} r[i] * r[j] * 2^(32*(i+j))
-    NO_UNROLL
-    for (int i = 0; i < K - 1; ++i) {
-        uint64_t ri = r[i];
-        uint64_t carry = 0;
-        NO_UNROLL
-        for (int j = i + 1; j < K; ++j) {
-            uint64_t prod = ri * static_cast<uint64_t>(r[j]) + t[i + j] + carry;
-            t[i + j] = static_cast<uint32_t>(prod);
-            carry = prod >> 32;
-        }
-        t[i + K] = static_cast<uint32_t>(carry);
-    }
-
-    // 2. Double off-diagonal sum
-    uint32_t cbit = 0;
-    NO_UNROLL
-    for (int i = 1; i < 2 * K; ++i) {
-        uint32_t v = t[i];
-        t[i] = (v << 1) | cbit;
-        cbit = v >> 31;
-    }
-    t[2 * K] = cbit;
-
-    // 3. Add diagonal squares r[i]^2
-    uint64_t carry = 0;
     NO_UNROLL
     for (int i = 0; i < K; ++i) {
-        uint64_t ri = r[i];
-        uint64_t sq = ri * ri;
-        uint64_t s0 = static_cast<uint64_t>(t[2 * i]) + (sq & 0xFFFFFFFFULL) + carry;
-        t[2 * i] = static_cast<uint32_t>(s0);
-        uint64_t s1 = static_cast<uint64_t>(t[2 * i + 1]) + (sq >> 32) + (s0 >> 32);
-        t[2 * i + 1] = static_cast<uint32_t>(s1);
-        carry = s1 >> 32;
-    }
-    t[2 * K] += static_cast<uint32_t>(carry);
-
-    // 4. Montgomery reduction mod N
-    uint32_t extra = t[2 * K];
-    NO_UNROLL
-    for (int i = 0; i < K; ++i) {
-        uint32_t m = t[i] * n0inv;
-        uint64_t m64 = m;
-        uint64_t c = 0;
+        uint64_t ri = R_AT(i);
+        uint64_t C = 0;
         NO_UNROLL
         for (int j = 0; j < K; ++j) {
-            uint64_t prod = m64 * static_cast<uint64_t>(N[j]) + t[i + j] + c;
-            t[i + j] = static_cast<uint32_t>(prod);
-            c = prod >> 32;
+            uint64_t S = static_cast<uint64_t>(T_AT(j)) + ri * static_cast<uint64_t>(R_AT(j)) + C;
+            T_AT(j) = static_cast<uint32_t>(S);
+            C = S >> 32;
         }
-        int idx = i + K;
+        uint64_t S_top = static_cast<uint64_t>(T_AT(K)) + C;
+        T_AT(K) = static_cast<uint32_t>(S_top);
+        uint32_t t_k1 = static_cast<uint32_t>(S_top >> 32); // <= 1
+
+        uint32_t t0 = T_AT(0);
+        uint64_t m = static_cast<uint32_t>(t0 * n0inv);
+        uint64_t S0 = static_cast<uint64_t>(t0) + m * static_cast<uint64_t>(N[0]);
+        C = S0 >> 32;
+
         NO_UNROLL
-        while (c && idx < 2 * K) {
-            uint64_t s = static_cast<uint64_t>(t[idx]) + c;
-            t[idx] = static_cast<uint32_t>(s);
-            c = s >> 32;
-            ++idx;
+        for (int j = 1; j < K; ++j) {
+            uint64_t S = static_cast<uint64_t>(T_AT(j)) + m * static_cast<uint64_t>(N[j]) + C;
+            T_AT(j - 1) = static_cast<uint32_t>(S);
+            C = S >> 32;
         }
-        extra += static_cast<uint32_t>(c);
+        uint64_t S_last = static_cast<uint64_t>(T_AT(K)) + C;
+        T_AT(K - 1) = static_cast<uint32_t>(S_last);
+        T_AT(K) = t_k1 + static_cast<uint32_t>(S_last >> 32);
     }
 
-    NO_UNROLL
-    for (int i = 0; i < K; ++i) r[i] = t[i + K];
-    if (extra || gte_N(r, N, K)) {
-        sub_N(r, N, K);
+    // Final conditional subtraction: if T >= N, R = T - N; else R = T
+    if (T_AT(K) > 0U || gte_strided(T, N, K, stride)) {
+        uint64_t borrow = 0;
+        NO_UNROLL
+        for (int i = 0; i < K; ++i) {
+            uint64_t ti = T_AT(i);
+            uint64_t bi = static_cast<uint64_t>(N[i]) + borrow;
+            R_AT(i) = static_cast<uint32_t>(ti - bi);
+            borrow = (ti < bi) ? 1ULL : 0ULL;
+        }
+    } else {
+        NO_UNROLL
+        for (int i = 0; i < K; ++i) R_AT(i) = T_AT(i);
     }
 }
 
 // ============================================================================
-// Exact O(K) Small-Base Multiply: r <- (r * a) mod N, for 0 < a < 2^32
-// Reuses caller's scratch buffer p[0..K].
+// Exact O(K) Small-Base Multiply in Transposed Shared Memory: R <- (R * a) mod N
+// Reuses T[0..K] with zero extra memory.
 // ============================================================================
-HD static __attribute__((noinline)) void mul_u32_mod(uint32_t* r, uint32_t* p, uint32_t a,
-                                                     const uint32_t* N, uint64_t inv64,
-                                                     int K, int shift_S) {
+HD static __attribute__((noinline)) void mul_u32_mod_smem(uint32_t* R, uint32_t* T, uint32_t a,
+                                                          const uint32_t* N, uint64_t inv64,
+                                                          int K, int shift_S, int stride) {
     uint64_t a64 = a;
     uint64_t carry = 0;
     NO_UNROLL
     for (int i = 0; i < K; ++i) {
-        uint64_t prod = static_cast<uint64_t>(r[i]) * a64 + carry;
-        p[i] = static_cast<uint32_t>(prod);
+        uint64_t prod = static_cast<uint64_t>(R_AT(i)) * a64 + carry;
+        T_AT(i) = static_cast<uint32_t>(prod);
         carry = prod >> 32;
     }
-    p[K] = static_cast<uint32_t>(carry);
+    T_AT(K) = static_cast<uint32_t>(carry);
 
-    // Since K is the exact active limb count of N (N[K-1] != 0), shift_S is in [0, 31]
+    uint32_t tk = T_AT(K);
+    uint32_t tk1 = T_AT(K - 1);
     uint64_t p_top64;
     if (shift_S == 0) {
-        p_top64 = (static_cast<uint64_t>(p[K]) << 32) | static_cast<uint64_t>(p[K - 1]);
+        p_top64 = (static_cast<uint64_t>(tk) << 32) | static_cast<uint64_t>(tk1);
     } else {
-        uint32_t hi = (p[K] << shift_S) | (p[K - 1] >> (32 - shift_S));
-        uint32_t lo = (p[K - 1] << shift_S) | (p[K - 2] >> (32 - shift_S));
+        uint32_t tk2 = T_AT(K - 2);
+        uint32_t hi = (tk << shift_S) | (tk1 >> (32 - shift_S));
+        uint32_t lo = (tk1 << shift_S) | (tk2 >> (32 - shift_S));
         p_top64 = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
     }
 
     uint64_t q_est = umul64hi_fn(p_top64, inv64) >> 31;
     if (q_est > 0xFFFFFFFFULL) q_est = 0xFFFFFFFFULL;
 
-    // Subtract q_est * N from p[0..K] (guaranteed non-negative)
     uint64_t borrow = 0;
     NO_UNROLL
     for (int i = 0; i < K; ++i) {
         uint64_t sub = q_est * static_cast<uint64_t>(N[i]) + borrow;
         uint32_t sub_lo = static_cast<uint32_t>(sub);
         uint64_t sub_hi = sub >> 32;
-        uint32_t pi = p[i];
-        p[i] = pi - sub_lo;
+        uint32_t pi = T_AT(i);
+        T_AT(i) = pi - sub_lo;
         borrow = sub_hi + (pi < sub_lo ? 1ULL : 0ULL);
     }
-    p[K] -= static_cast<uint32_t>(borrow);
+    T_AT(K) -= static_cast<uint32_t>(borrow);
 
-    // Final exact correction (runs at most 2 iterations)
     NO_UNROLL
-    while (p[K] > 0 || gte_N(p, N, K)) {
+    while (T_AT(K) > 0U || gte_strided(T, N, K, stride)) {
         uint64_t b = 0;
         NO_UNROLL
         for (int i = 0; i < K; ++i) {
-            uint64_t pi = p[i];
+            uint64_t pi = T_AT(i);
             uint64_t bi = static_cast<uint64_t>(N[i]) + b;
-            p[i] = static_cast<uint32_t>(pi - bi);
+            T_AT(i) = static_cast<uint32_t>(pi - bi);
             b = (pi < bi) ? 1ULL : 0ULL;
         }
-        p[K] -= static_cast<uint32_t>(b);
+        T_AT(K) -= static_cast<uint32_t>(b);
     }
 
     NO_UNROLL
-    for (int i = 0; i < K; ++i) r[i] = p[i];
+    for (int i = 0; i < K; ++i) R_AT(i) = T_AT(i);
 }
 
-// ============================================================================
-// Strong Pseudoprime (Miller-Rabin) test for a single 32-bit prime base `a`
-// ============================================================================
-HD static inline bool miller_rabin_base(uint32_t a, const ModParams& P, uint32_t* out_ad_mont = nullptr) {
+HD static inline bool miller_rabin_base_smem(uint32_t a, const ModParams& P,
+                                             uint32_t* R, uint32_t* T, int stride,
+                                             uint32_t* out_ad_mont = nullptr) {
     const int K = P.K;
-    uint32_t r[MAX_LIMBS];
-    uint32_t scratch[2 * MAX_LIMBS + 1];
-
     NO_UNROLL
-    for (int i = 0; i < K; ++i) r[i] = P.one_mont[i];
+    for (int i = 0; i < K; ++i) R_AT(i) = P.one_mont[i];
 
     NO_UNROLL
     for (int bit = P.d_msb; bit >= 0; --bit) {
         if (bit != P.d_msb) {
-            mont_sqr(r, scratch, P.N, P.n0inv, K);
+            mont_sqr_cios(R, T, P.N, P.n0inv, K, stride);
         }
         if ((P.d[bit >> 5] >> (bit & 31)) & 1U) {
-            mul_u32_mod(r, scratch, a, P.N, P.inv64, K, P.shift_S);
+            mul_u32_mod_smem(R, T, a, P.N, P.inv64, K, P.shift_S, stride);
         }
     }
 
     if (out_ad_mont != nullptr) {
-        for (int i = 0; i < K; ++i) out_ad_mont[i] = r[i];
+        for (int i = 0; i < K; ++i) out_ad_mont[i] = R_AT(i);
     }
 
-    if (eq_K(r, P.one_mont, K) || eq_K(r, P.minus_one_mont, K)) {
+    if (eq_strided(R, P.one_mont, K, stride) || eq_strided(R, P.minus_one_mont, K, stride)) {
         return true;
     }
 
     NO_UNROLL
     for (int j = 1; j < P.s_twos; ++j) {
-        mont_sqr(r, scratch, P.N, P.n0inv, K);
-        if (eq_K(r, P.minus_one_mont, K)) {
+        mont_sqr_cios(R, T, P.N, P.n0inv, K, stride);
+        if (eq_strided(R, P.minus_one_mont, K, stride)) {
             return true;
         }
     }
@@ -305,17 +267,31 @@ static void from_mont_cpu(uint32_t* r, const uint32_t* N, uint32_t n0inv, int K)
         extra += static_cast<uint32_t>(c);
     }
     for (int i = 0; i < K; ++i) r[i] = t[i + K];
-    if (extra || gte_N(r, N, K)) sub_N(r, N, K);
+    if (extra || gte_strided(r, N, K, 1)) {
+        uint64_t borrow = 0;
+        for (int i = 0; i < K; ++i) {
+            uint64_t ai = r[i];
+            uint64_t bi = static_cast<uint64_t>(N[i]) + borrow;
+            r[i] = static_cast<uint32_t>(ai - bi);
+            borrow = (ai < bi) ? 1ULL : 0ULL;
+        }
+    }
 }
 #else
 __global__ void mr_batch_kernel(const uint32_t* __restrict__ primes, int count,
                                 uint32_t* __restrict__ witness_out) {
+    extern __shared__ uint32_t smem[];
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     if (*witness_out != 0) return;
 
+    const int K = c_params.K;
+    const int stride = blockDim.x;
+    uint32_t* R = smem + threadIdx.x;
+    uint32_t* T = smem + K * stride + threadIdx.x;
+
     uint32_t a = primes[idx];
-    if (!miller_rabin_base(a, c_params)) {
+    if (!miller_rabin_base_smem(a, c_params, R, T, stride)) {
         atomicCAS(witness_out, 0U, a);
     }
 }
@@ -451,14 +427,13 @@ static ModParams build_mod_params(const HostBig& N) {
         std::exit(1);
     }
 
-    int K = (bits + 31) / 32; // exact active limb count!
+    int K = (bits + 31) / 32;
     if (K > MAX_LIMBS) {
-        fprintf(stderr, "ERROR: N requires %d limbs > compiled MAX_LIMBS=%d. Recompile with -DMAX_LIMBS=%d.\n",
-                K, MAX_LIMBS, K + 8);
+        fprintf(stderr, "ERROR: N requires %d limbs > compiled MAX_LIMBS=%d.\n", K, MAX_LIMBS);
         std::exit(1);
     }
     P.K = K;
-    P.shift_S = 32 * K - bits; // strictly in [0, 31]
+    P.shift_S = 32 * K - bits;
 
     for (int i = 0; i < K; ++i) P.N[i] = N.limbs[i];
     P.n0inv = compute_n0inv(P.N[0]);
@@ -570,8 +545,10 @@ int main(int argc, char** argv) {
     size_t max_bases = 0;
     size_t start_idx = 0;
     size_t chunk_size = 65536;
-    int threads_per_block = 64;
+    int threads_per_block = 0; // 0 = auto-optimal for max on-chip shared memory occupancy!
+#ifdef CPU_VERIFY_MODE
     bool dump_first_ad = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -584,9 +561,10 @@ int main(int argc, char** argv) {
         else if (arg == "--start-idx" && i + 1 < argc) start_idx = std::strtoull(argv[++i], nullptr, 10);
         else if (arg == "--chunk" && i + 1 < argc) chunk_size = std::strtoull(argv[++i], nullptr, 10);
         else if (arg == "--tpb" && i + 1 < argc) threads_per_block = std::atoi(argv[++i]);
+#ifdef CPU_VERIFY_MODE
         else if (arg == "--dump-ad") dump_first_ad = true;
+#endif
     }
-    (void)dump_first_ad;
 
     if (!dec_file.empty()) {
         std::ifstream ifs(dec_file);
@@ -621,30 +599,51 @@ int main(int argc, char** argv) {
     size_t target_end = (max_bases > 0 && start_idx + max_bases < total_primes) ? (start_idx + max_bases) : total_primes;
 
     std::string gpu_name = "CPU_VERIFY_MODE";
+    size_t smem_bytes = 0;
 #ifndef CPU_VERIFY_MODE
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     gpu_name = prop.name;
-    CUDA_CHECK(cudaDeviceSetCacheConfig(cudaFuncCachePreferL1));
+    int max_smem = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+    CUDA_CHECK(cudaFuncSetAttribute(mr_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem));
     CUDA_CHECK(cudaMemcpyToSymbol(c_params, &P, sizeof(ModParams)));
+
+    size_t bytes_per_thread = static_cast<size_t>(2 * P.K + 2) * sizeof(uint32_t);
+    int max_tpb = static_cast<int>(max_smem / bytes_per_thread) & ~31; // multiple of warp size 32
+    if (max_tpb < 32) {
+        fprintf(stderr, "ERROR: K=%d requires %zu B/thread -> 32 threads need %zu B > max_smem %d B.\n",
+                P.K, bytes_per_thread, 32 * bytes_per_thread, max_smem);
+        return 1;
+    }
+    if (threads_per_block <= 0 || threads_per_block > max_tpb) {
+        threads_per_block = std::min(128, max_tpb);
+    }
+    smem_bytes = static_cast<size_t>(threads_per_block) * bytes_per_thread;
+#else
+    if (threads_per_block <= 0) threads_per_block = 1;
 #endif
 
-    printf("=== Post-GRH CUDA Miller-Bach Prover (Voorhees & Google Neon, Nov 2026) ===\n");
-    printf("Target      : %s (%d bits, K=%d active limbs / MAX_LIMBS=%d, shift_S=%d, s=%d)\n",
-           label.c_str(), bits, P.K, MAX_LIMBS, P.shift_S, P.s_twos);
-    printf("Device      : %s\n", gpu_name.c_str());
+    printf("=== Post-GRH CUDA Shared-Memory CIOS Prover v2 (Voorhees & Google Neon, Nov 2026) ===\n");
+    printf("Target      : %s (%d bits, K=%d active limbs, shift_S=%d, s=%d)\n",
+           label.c_str(), bits, P.K, P.shift_S, P.s_twos);
+    printf("Device      : %s | tpb=%d | shared_mem=%.1f KB/block (0 DRAM spill!)\n",
+           gpu_name.c_str(), threads_per_block, smem_bytes / 1024.0);
     printf("Bach Bound B: %u | Prime Bases pi(B): %zu (sieved in %.3fs)\n", B, total_primes, sieve_s);
-    printf("Testing     : [%zu .. %zu) (%zu bases, chunk=%zu, tpb=%d)\n",
-           start_idx, target_end, target_end - start_idx, chunk_size, threads_per_block);
+    printf("Testing     : [%zu .. %zu) (%zu bases, chunk=%zu)\n",
+           start_idx, target_end, target_end - start_idx, chunk_size);
     fflush(stdout);
 
     auto t0 = std::chrono::steady_clock::now();
     uint32_t witness = 0;
 
 #ifdef CPU_VERIFY_MODE
+    std::vector<uint32_t> R_buf(P.K, 0);
+    std::vector<uint32_t> T_buf(P.K + 2, 0);
     for (size_t i = start_idx; i < target_end; ++i) {
         uint32_t ad[MAX_LIMBS];
-        bool ok = miller_rabin_base(primes[i], P, (dump_first_ad && i == start_idx) ? ad : nullptr);
+        bool ok = miller_rabin_base_smem(primes[i], P, R_buf.data(), T_buf.data(), 1,
+                                         (dump_first_ad && i == start_idx) ? ad : nullptr);
         if (dump_first_ad && i == start_idx) {
             from_mont_cpu(ad, P.N, P.n0inv, P.K);
             HostBig h;
@@ -666,7 +665,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_primes, primes.data() + pos, cur * sizeof(uint32_t), cudaMemcpyHostToDevice));
 
         int blocks = (cur + threads_per_block - 1) / threads_per_block;
-        mr_batch_kernel<<<blocks, threads_per_block>>>(d_primes, cur, d_witness);
+        mr_batch_kernel<<<blocks, threads_per_block, smem_bytes>>>(d_primes, cur, d_witness);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -700,7 +699,8 @@ int main(int argc, char** argv) {
             << "  \"label\": \"" << label << "\",\n"
             << "  \"bits\": " << bits << ",\n"
             << "  \"limbs_K\": " << P.K << ",\n"
-            << "  \"max_limbs\": " << MAX_LIMBS << ",\n"
+            << "  \"tpb\": " << threads_per_block << ",\n"
+            << "  \"shared_mem_kb\": " << std::fixed << std::setprecision(1) << (smem_bytes / 1024.0) << ",\n"
             << "  \"device\": \"" << gpu_name << "\",\n"
             << "  \"bach_bound_B\": " << B << ",\n"
             << "  \"total_prime_bases\": " << total_primes << ",\n"
